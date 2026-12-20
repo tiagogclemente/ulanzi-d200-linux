@@ -81,6 +81,7 @@ def _load_gif_frames(path: str, content_margin=0, background_tile=None):
         raise ValueError("Button 14 GIF must contain at least two frames")
     return frames
 
+CONFIG_WATCH_INTERVAL = 0.3  # seconds between checks of the config file's mtime
 
 
 class UlanziDaemon:
@@ -106,6 +107,10 @@ class UlanziDaemon:
         self._stats_requested = threading.Event()
         self._stats_lock = threading.Lock()
         self._stats_result = None
+        # Last seen (mtime_ns, size) of the config file: a change reloads it
+        # without a restart, so a program can redraw the page by rewriting it.
+        self._config_stamp: Optional[tuple] = None
+        self._config_last_check: float = 0.0
 
     def start(self):
         """Start the daemon"""
@@ -114,6 +119,7 @@ class UlanziDaemon:
         try:
             # Load configuration
             ConfigParser.ensure_default(self.config_path)
+            self._config_stamp = self._read_config_stamp()
             self.config = ConfigParser.load(self.config_path)
 
             # Validate configuration
@@ -207,6 +213,14 @@ class UlanziDaemon:
                     )
                     continue
 
+                # Reload the page when the config file changed on disk
+                if self._reload_config_if_changed(time.monotonic()):
+                    next_keepalive = 0.0
+                    next_gif_frame = (
+                        time.monotonic() + self.gif_frames[0][1]
+                        if self.gif_frames else float('inf')
+                    )
+
                 now = time.monotonic()
                 if now >= next_keepalive:
                     self.device.set_small_window_data(
@@ -245,6 +259,47 @@ class UlanziDaemon:
             raise
         finally:
             self.stop()
+
+    def _read_config_stamp(self) -> Optional[tuple]:
+        """(mtime_ns, size) of the config file, or None when it cannot be read."""
+        try:
+            st = Path(self.config_path).stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _reload_config_if_changed(self, now: float) -> bool:
+        """Reload the config file when it changed on disk and push the new page.
+
+        A page switch (copying another page over the config file) or a program
+        that redraws its page (rewriting the file) then needs no restart. A file
+        that does not parse or validate is ignored: the current page stays.
+        Returns True when a new page was pushed, so the loop restarts its timers.
+        """
+        if (now - self._config_last_check) < CONFIG_WATCH_INTERVAL:
+            return False
+        self._config_last_check = now
+        stamp = self._read_config_stamp()
+        if stamp is None or stamp == self._config_stamp:
+            return False
+        self._config_stamp = stamp
+        try:
+            config = ConfigParser.load(self.config_path)
+        except Exception as exc:
+            logger.warning(f"Config changed but did not load: {exc!r}; keeping the current page")
+            return False
+        errors = ConfigParser.validate(config)
+        if errors:
+            logger.warning(f"Config changed but is not valid ({'; '.join(errors)}); keeping the current page")
+            return False
+        self.config = config
+        logger.info("Config file changed: page reloaded")
+        try:
+            self._configure_device()
+            self._start_stats_worker()
+        except Exception as exc:
+            logger.error(f"Re-configure after reload failed: {exc!r}")
+        return True
 
     def _init_obs_client(self):
         """Initialize OBS WebSocket client"""
