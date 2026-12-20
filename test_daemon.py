@@ -119,6 +119,34 @@ class UlanziDaemonTest(unittest.TestCase):
             daemon._on_button_press(ButtonPress(index=1, pressed=True, state=0))
             self.assertEqual([("command", {"cmd": "allowed"})], daemon.executor.calls)
 
+    def test_config_change_on_disk_reloads_the_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            daemon = UlanziDaemon(str(path))
+            device = StatsDisplay()
+            device.clock = FakeClock(daemon)
+            try:
+                with (
+                    patch("ulanzi_manager.daemon.UlanziDevice", return_value=device),
+                    patch.object(daemon.metrics, "sample", return_value={"cpu": 25, "mem": 50, "gpu": 0}),
+                ):
+                    self.assertTrue(daemon.start())
+                    data = yaml.safe_load(path.read_text())
+                    self.assertFalse(daemon._reload_config_if_changed(10.0))
+
+                    data["brightness"] = 40
+                    path.write_text(yaml.safe_dump(data) + "# changed\n")
+                    pushes = len(device.button_calls)
+                    self.assertTrue(daemon._reload_config_if_changed(20.0))
+                    self.assertEqual(40, daemon.config.brightness)
+                    self.assertGreater(len(device.button_calls), pushes)
+
+                    path.write_text("brightness: [not, valid\n")
+                    self.assertFalse(daemon._reload_config_if_changed(30.0))
+                    self.assertEqual(40, daemon.config.brightness)
+            finally:
+                daemon.stop()
+
     def test_first_run_provisions_and_renders_without_missing_images(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "new" / "config.yaml"
